@@ -995,7 +995,13 @@ def verify_dashboard_session(auth_header: Optional[str]) -> None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid dashboard session.")
 
     expires_at, provided_signature = token_parts
-    if not expires_at.isdigit() or int(expires_at) <= int(time.time()):
+    # Bound untrusted input before integer conversion; accept only the wire format
+    # emitted by this server (ASCII timestamp and SHA-256 hex signature).
+    if (not expires_at.isascii() or not expires_at.isdigit() or len(expires_at) > 12
+            or len(provided_signature) != 64
+            or any(char not in "0123456789abcdef" for char in provided_signature)):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid dashboard session.")
+    if int(expires_at) <= int(time.time()):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Dashboard session expired.")
 
     expected_signature = _dashboard_token_signature(expires_at, signing_secret)
@@ -1589,7 +1595,7 @@ def list_recent_memories(
 def create_dashboard_session(request: DashboardSessionRequest):
     """Issues a short-lived token for dashboard memory deletion without exposing server secrets."""
     expected_password, signing_secret = _dashboard_auth_config()
-    if not hmac.compare_digest(request.password, expected_password):
+    if not hmac.compare_digest(request.password.encode("utf-8"), expected_password.encode("utf-8")):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect dashboard password.")
 
     expires_at = str(int(time.time()) + DASHBOARD_SESSION_TTL_SECONDS)
