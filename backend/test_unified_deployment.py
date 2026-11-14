@@ -7,7 +7,7 @@ Tests:
 3. Unknown API 404 Guard (never returns index.html)
 4. Path Traversal Guard
 5. Missing Frontend Build Graceful Fallback
-6. Security & Configuration Validation (Qdrant remote enforcement in production, admin protection, webhook secrets)
+6. Security & Configuration Validation (Qdrant, admin/webhook protection, dashboard deletion sessions)
 
 Safety:
 - All tests run in-memory using FastAPI TestClient.
@@ -17,6 +17,7 @@ Safety:
 
 import os
 import sys
+import secrets
 import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
@@ -37,7 +38,11 @@ class TestUnifiedDeployment(unittest.TestCase):
         # Create an isolated temporary directory for test reasoning result file
         self.temp_dir = tempfile.TemporaryDirectory()
         self.test_reason_file = os.path.join(self.temp_dir.name, "test_reason.json")
+        self.dashboard_password = secrets.token_urlsafe(32)
+        self.session_secret = secrets.token_urlsafe(32)
         self.mock_env = {
+            "MEMORA_DASHBOARD_PASSWORD": self.dashboard_password,
+            "MEMORA_SESSION_SECRET": self.session_secret,
             "MEMORA_REASONING_RESULT_FILE": self.test_reason_file,
             "ENVIRONMENT": "development",
             "DEMO_UID": "test_demo_user",
@@ -45,6 +50,7 @@ class TestUnifiedDeployment(unittest.TestCase):
         self.env_patcher = patch.dict(os.environ, self.mock_env)
         self.env_patcher.start()
         self.client = TestClient(memora_app.app)
+        self.addCleanup(self.client.close)
 
     def tearDown(self):
         self.env_patcher.stop()
@@ -313,17 +319,19 @@ class TestUnifiedDeployment(unittest.TestCase):
     # 9. Bundled Static Packaging Verification
     def test_9_bundled_static_packaging_verification(self):
         """Verifies that backend/static packaging is preferred and bundles index.html and assets."""
-        bundled_static = os.path.join(backend_dir, "static")
-        self.assertTrue(os.path.isdir(bundled_static), "backend/static/ must exist after packaging")
-        self.assertTrue(
-            os.path.isfile(os.path.join(bundled_static, "index.html")),
-            "backend/static/index.html must exist in the AppSail bundle",
-        )
-        self.assertTrue(
-            os.path.isdir(os.path.join(bundled_static, "assets")),
-            "backend/static/assets must exist in the AppSail bundle",
-        )
-        self.assertEqual(memora_app.get_frontend_dist_dir(), bundled_static)
+        # Build output is intentionally gitignored; exercise packaging selection in
+        # an isolated filesystem instead of requiring a prior frontend build.
+        fake_backend = os.path.join(self.temp_dir.name, "backend")
+        bundled_static = os.path.join(fake_backend, "static")
+        os.makedirs(os.path.join(bundled_static, "assets"))
+        with open(os.path.join(bundled_static, "index.html"), "w") as index:
+            index.write('<div id="root"></div>')
+        with patch.object(memora_app, "__file__", os.path.join(fake_backend, "app.py")):
+            self.assertEqual(memora_app.get_frontend_dist_dir(), bundled_static)
+            self.assertTrue(memora_app._is_frontend_built())
+            os.remove(os.path.join(bundled_static, "index.html"))
+            self.assertEqual(memora_app.get_frontend_dist_dir(),
+                             os.path.join(self.temp_dir.name, "frontend", "dist"))
 
     # 10. FastEmbed Cache Path Resolution
     def test_10_fastembed_cache_path_resolution(self):
@@ -381,6 +389,14 @@ class TestUnifiedDeployment(unittest.TestCase):
                 self.fail(f"init_qdrant_collection raised unexpectedly on existing index: {e}")
 
 
+    def dashboard_headers(self):
+        response = self.client.post("/dashboard/session", json={"password": self.dashboard_password})
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["token_type"], "bearer")
+        self.assertEqual(data["expires_in"], 3600)
+        return {"Authorization": "Bearer " + data["access_token"]}
+
     # 14. Delete Memory Success (Owner)
     def test_14_delete_memory_success(self):
         """Verifies that an authorized user can delete their own memory record."""
@@ -391,7 +407,7 @@ class TestUnifiedDeployment(unittest.TestCase):
         mock_client.retrieve.return_value = [mock_point]
 
         with patch("app.get_qdrant_client", return_value=mock_client):
-            resp = self.client.delete("/memories/mem-123")
+            resp = self.client.delete("/memories/mem-123", headers=self.dashboard_headers())
             self.assertEqual(resp.status_code, 200)
             data = resp.json()
             self.assertEqual(data.get("status"), "success")
@@ -408,9 +424,10 @@ class TestUnifiedDeployment(unittest.TestCase):
         mock_client.retrieve.return_value = []
 
         with patch("app.get_qdrant_client", return_value=mock_client):
-            resp = self.client.delete("/memories/non-existent-id")
+            resp = self.client.delete("/memories/non-existent-id", headers=self.dashboard_headers())
             self.assertEqual(resp.status_code, 404)
             self.assertIn("not found", resp.json().get("detail", ""))
+            mock_client.delete.assert_not_called()
 
     # 16. Delete Memory Cross-User Forbidden
     def test_16_delete_memory_cross_user_forbidden(self):
@@ -422,24 +439,98 @@ class TestUnifiedDeployment(unittest.TestCase):
         mock_client.retrieve.return_value = [mock_point]
 
         with patch("app.get_qdrant_client", return_value=mock_client):
-            resp = self.client.delete("/memories/mem-other-456")
+            resp = self.client.delete("/memories/mem-other-456?uid=victim_user", headers=self.dashboard_headers())
             self.assertEqual(resp.status_code, 403)
             self.assertIn("Forbidden", resp.json().get("detail", ""))
             mock_client.delete.assert_not_called()
 
-    # 17. Delete Memory Production Admin Key Enforcement
-    def test_17_delete_memory_production_admin_required(self):
-        """Verifies that in production, DELETE /memories/{id} requires valid MEMORA_ADMIN_KEY."""
-        with patch.dict(os.environ, {"ENVIRONMENT": "production", "MEMORA_ADMIN_KEY": "secret-admin-pass"}):
-            # Attempt without key
-            resp_no_key = self.client.delete("/memories/mem-123")
-            self.assertEqual(resp_no_key.status_code, 401)
+    # Dashboard sessions are required in development and production alike.
+    def test_17_delete_requires_session_not_admin_key(self):
+        admin_key = secrets.token_urlsafe(32)
+        for environment in ("development", "production"):
+            with self.subTest(environment=environment), patch.dict(os.environ, {
+                "ENVIRONMENT": environment, "MEMORA_ADMIN_KEY": admin_key,
+            }), patch("app.get_qdrant_client") as get_client:
+                for headers in ({}, {"X-Admin-Key": admin_key},
+                                {"Authorization": "Bearer " + admin_key}):
+                    self.assertEqual(self.client.delete("/memories/mem-123", headers=headers).status_code, 401)
+                get_client.assert_not_called()
 
-            # Attempt with wrong key
-            resp_wrong_key = self.client.delete("/memories/mem-123", headers={"X-Admin-Key": "wrong"})
-            self.assertEqual(resp_wrong_key.status_code, 401)
+    def test_18_incorrect_dashboard_password(self):
+        for password in (secrets.token_urlsafe(32), "incorrect-\u2603"):
+            with self.subTest(unicode=not password.isascii()), patch("app.get_qdrant_client") as get_client:
+                response = self.client.post("/dashboard/session", json={"password": password})
+                self.assertEqual(response.status_code, 401)
+                self.assertNotIn("access_token", response.json())
+                get_client.assert_not_called()
+
+    def test_19_session_expiry_boundary(self):
+        with patch("app.time.time", return_value=2_000_000_000):
+            headers = self.dashboard_headers()
+        for now, expected in ((2_000_003_599, 404), (2_000_003_600, 401), (2_000_003_601, 401)):
+            with self.subTest(now=now), patch("app.time.time", return_value=now), patch("app.get_qdrant_client") as get_client:
+                get_client.return_value.retrieve.return_value = []
+                response = self.client.delete("/memories/mem-123", headers=headers)
+                self.assertEqual(response.status_code, expected)
+                if expected == 401:
+                    get_client.assert_not_called()
+                get_client.return_value.delete.assert_not_called()
+
+    def test_20_invalid_sessions(self):
+        with patch("app.time.time", return_value=2_000_000_000):
+            valid = self.dashboard_headers()["Authorization"]
+            expiry, signature = valid[7:].split(".")
+            invalid_headers = (
+                "Basic " + valid[7:], "Bearer ", "Bearer malformed",
+                "Bearer ." + signature, "Bearer not-a-time." + signature,
+                "Bearer " + expiry + ".", "Bearer " + expiry + "." + "0" * 64,
+                "Bearer " + str(int(expiry) + 1) + "." + signature,
+                valid + ".extra", "Bearer " + "9" * 5000 + "." + signature,
+            )
+            with patch("app.get_qdrant_client") as get_client:
+                for index, header in enumerate(invalid_headers):
+                    with self.subTest(case=index):
+                        response = self.client.delete("/memories/mem-123", headers={"Authorization": header})
+                        self.assertEqual(response.status_code, 401)
+                get_client.assert_not_called()
+
+    def test_21_missing_auth_configuration_fails_closed(self):
+        headers = self.dashboard_headers()
+        for name in ("MEMORA_DASHBOARD_PASSWORD", "MEMORA_SESSION_SECRET"):
+            for value in (None, "", "   "):
+                with self.subTest(variable=name, value=value), patch.dict(os.environ), patch("app.get_qdrant_client") as get_client:
+                    if value is None:
+                        os.environ.pop(name, None)
+                    else:
+                        os.environ[name] = value
+                    response = self.client.post("/dashboard/session", json={"password": self.dashboard_password})
+                    self.assertEqual(response.status_code, 503)
+                    self.assertNotIn("access_token", response.json())
+                    self.assertEqual(self.client.delete("/memories/mem-123", headers=headers).status_code, 503)
+                    get_client.assert_not_called()
+
+    def test_22_production_authenticated_deletion_without_admin_key(self):
+        with patch.dict(os.environ, {"ENVIRONMENT": "production", "MEMORA_ADMIN_KEY": ""}):
+            self.test_14_delete_memory_success()
+
+    def test_23_rotated_signing_secret_rejects_existing_session(self):
+        headers = self.dashboard_headers()
+        with patch.dict(os.environ, {"MEMORA_SESSION_SECRET": secrets.token_urlsafe(32)}), patch("app.get_qdrant_client") as get_client:
+            self.assertEqual(self.client.delete("/memories/mem-123", headers=headers).status_code, 401)
+            get_client.assert_not_called()
+
+    def test_24_unicode_dashboard_password_can_authenticate(self):
+        self.dashboard_password = secrets.token_urlsafe(32) + "\u2603"
+        with patch.dict(os.environ, {"MEMORA_DASHBOARD_PASSWORD": self.dashboard_password}):
+            self.test_14_delete_memory_success()
+
+    def test_25_memory_without_owner_cannot_be_deleted(self):
+        with patch("app.get_qdrant_client") as get_client:
+            get_client.return_value.retrieve.return_value = [MagicMock(payload={})]
+            response = self.client.delete("/memories/ownerless", headers=self.dashboard_headers())
+            self.assertEqual(response.status_code, 403)
+            get_client.return_value.delete.assert_not_called()
 
 
 if __name__ == "__main__":
     unittest.main()
-
